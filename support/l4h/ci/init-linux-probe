@@ -1,0 +1,60 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# dom0 init script for the x86_64 l4h PV Linux baseline & KVM probe.
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs tmp /tmp
+
+fail() {
+	echo "L4H_PV_PROBE: FAIL: $*"
+	poweroff -f
+}
+
+NONCE=$(sed -n 's/.*L4H_PV_NONCE=\([^ ]*\).*/\1/p' /proc/cmdline)
+[ -n "$NONCE" ] || fail "missing L4H_PV_NONCE in /proc/cmdline"
+
+echo "L4H_PV_PROBE: start nonce=$NONCE kernel=$(uname -r) cpus=$(nproc)"
+
+if grep -qE '^flags[[:space:]]*:.*\b(vmx|svm)\b' /proc/cpuinfo; then
+	fail "inner guest CPU unexpectedly exposes vmx/svm"
+fi
+INNER_VIRT=none
+
+free_mib() {
+	l4hctl info | sed -n 's/memory: \([0-9]*\) MiB free.*/\1/p'
+}
+
+l4hctl info || fail "l4hctl info failed"
+BASE_MIB=$(free_mib)
+[ -n "$BASE_MIB" ] || fail "could not parse free MiB from l4hctl info"
+echo "L4H_PV_PROBE: dom0 free_mib_before=$BASE_MIB inner_virt=$INNER_VIRT"
+
+VM_ID=$(l4hctl create probe-pv1 --initrd /bin/vm.cpio.gz --mem 128 --vcpus 1 \
+	--cmdline "console=hvc0 quiet L4H_PV_NONCE=$NONCE") \
+	|| fail "l4hctl create probe-pv1 failed"
+echo "L4H_PV_PROBE: created vm=$VM_ID"
+
+l4hctl console "$VM_ID" --until "GUEST: ready" --timeout 60 >/dev/null \
+	|| fail "probe-pv1 did not reach GUEST: ready"
+l4hctl list | grep -q "probe-pv1" || fail "probe-pv1 missing from l4hctl list"
+
+l4hctl shutdown "$VM_ID" || fail "l4hctl shutdown $VM_ID failed"
+i=0
+while [ "$i" -lt 300 ]; do
+	if l4hctl list | grep -q "probe-pv1 .* stopped"; then
+		break
+	fi
+	i=$((i + 1))
+	sleep 0.1
+done
+l4hctl list | grep -q "probe-pv1 .* stopped" || fail "probe-pv1 did not stop"
+
+l4hctl destroy "$VM_ID" || fail "l4hctl destroy $VM_ID failed"
+AFTER_MIB=$(free_mib)
+[ -n "$AFTER_MIB" ] || fail "could not parse free MiB after destroy"
+[ "$AFTER_MIB" -ge $((BASE_MIB - 1)) ] \
+	|| fail "memory not reclaimed: before=$BASE_MIB after=$AFTER_MIB"
+
+echo "L4H_PV_PROBE: PASS nonce=$NONCE inner_virt=$INNER_VIRT free_mib_before=$BASE_MIB free_mib_after=$AFTER_MIB"
+poweroff -f

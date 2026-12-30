@@ -1,0 +1,241 @@
+name: l4h PV KVM
+
+on:
+  push:
+    branches:
+      - l4h/pv-ci
+      - l4h/pv-int*
+  pull_request:
+    branches:
+      - staging
+    paths:
+      - .github/workflows/l4h-pv.yml
+      - support/l4h/ci/**
+      - plat/l4h/**
+      - drivers/l4h/**
+  workflow_dispatch:
+    inputs:
+      l4h_repo:
+        description: 'Public l4h repository (owner/name)'
+        required: false
+        default: 'losfair/l4h'
+        type: string
+      l4h_sha:
+        description: 'Exact 40-char l4h commit SHA'
+        required: false
+        default: 'fa54838586322ba8d0adf9a6942913d07c330f74'
+        type: string
+      vmbench_iters:
+        description: 'Iterations for Linux PV vmbench baseline'
+        required: false
+        default: '5'
+        type: string
+      force_rebuild_l4h:
+        description: 'Ignore cached prebuilt l4h release bundle and rebuild'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: l4h-pv-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare-l4h:
+    name: Prepare release l4h x86_64 stack
+    if: github.repository == 'AFK-surf/unikraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: debian:trixie
+      options: --device /dev/kvm
+    outputs:
+      l4h_repo: ${{ steps.meta.outputs.l4h_repo }}
+      l4h_sha: ${{ steps.meta.outputs.l4h_sha }}
+      cache_hit: ${{ steps.l4h_cache.outputs.cache-hit }}
+    env:
+      INPUT_L4H_REPO: ${{ inputs.l4h_repo }}
+      INPUT_L4H_SHA: ${{ inputs.l4h_sha }}
+      INPUT_FORCE_REBUILD: ${{ inputs.force_rebuild_l4h }}
+      L4H_LINUX_CC: ccache gcc
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Install git
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Resolve and validate pinned l4h coordinates
+        id: meta
+        run: |
+          set -euo pipefail
+          source support/l4h/ci/l4h-pin.env
+          repo="${INPUT_L4H_REPO:-$L4H_DEFAULT_REPO}"
+          sha="${INPUT_L4H_SHA:-$L4H_DEFAULT_SHA}"
+          if [[ ! "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid l4h_repo: $repo" >&2
+            exit 1
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "l4h_sha must be a full 40-char lowercase hex SHA, got: $sha" >&2
+            exit 1
+          fi
+          repo_key="${repo//\//-}"
+          {
+            echo "l4h_repo=$repo"
+            echo "l4h_repo_key=$repo_key"
+            echo "l4h_sha=$sha"
+            echo "linux_version=$L4H_LINUX_VERSION"
+            echo "cache_schema=$L4H_CACHE_SCHEMA"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore exact-version release l4h bundle cache
+        id: l4h_cache
+        if: env.INPUT_FORCE_REBUILD != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: l4h-prebuilt
+          key: l4h-release-x86_64-${{ steps.meta.outputs.cache_schema }}-${{ steps.meta.outputs.l4h_repo_key }}-${{ steps.meta.outputs.l4h_sha }}
+
+      - name: Checkout pinned l4h source with submodules (cache miss)
+        if: steps.l4h_cache.outputs.cache-hit != 'true'
+        env:
+          L4H_REPO: ${{ steps.meta.outputs.l4h_repo }}
+          L4H_SHA: ${{ steps.meta.outputs.l4h_sha }}
+        run: |
+          set -euo pipefail
+          rm -rf l4h
+          mkdir -p l4h
+          git -C l4h init
+          git -C l4h remote add origin "https://github.com/${L4H_REPO}.git"
+          git -C l4h fetch --depth 1 origin "$L4H_SHA"
+          git -C l4h checkout --detach FETCH_HEAD
+          git -C l4h submodule update --init --recursive --depth 1 \
+            || git -C l4h submodule update --init --recursive
+
+      - name: Restore Linux tarball cache (cache miss)
+        if: steps.l4h_cache.outputs.cache-hit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: l4h/build/dl
+          key: l4h-linux-dl-${{ steps.meta.outputs.linux_version }}
+
+      - name: Restore ccache (cache miss)
+        if: steps.l4h_cache.outputs.cache-hit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: .ccache
+          key: l4h-ccache-x86_64-${{ steps.meta.outputs.l4h_sha }}
+          restore-keys: l4h-ccache-x86_64-
+
+      - name: Restore Cargo cache (cache miss)
+        if: steps.l4h_cache.outputs.cache-hit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin/bindgen
+          key: l4h-cargo-x86_64-${{ steps.meta.outputs.l4h_sha }}
+          restore-keys: l4h-cargo-x86_64-
+
+      - name: Set up l4h x86_64 build environment (cache miss)
+        if: steps.l4h_cache.outputs.cache-hit != 'true'
+        run: l4h/tools/ci-setup.sh x86_64
+
+      - name: Build release x86_64 l4h stack (cache miss)
+        if: steps.l4h_cache.outputs.cache-hit != 'true'
+        env:
+          L4H_REPO: ${{ steps.meta.outputs.l4h_repo }}
+          L4H_SHA: ${{ steps.meta.outputs.l4h_sha }}
+        run: |
+          support/l4h/ci/build-l4h-release.sh l4h l4h-prebuilt/prebuilt-x86_64-release.tar.gz
+
+      - name: Verify release bundle manifest
+        env:
+          L4H_REPO: ${{ steps.meta.outputs.l4h_repo }}
+          L4H_SHA: ${{ steps.meta.outputs.l4h_sha }}
+        run: |
+          support/l4h/ci/verify-l4h-bundle.sh l4h-prebuilt/prebuilt-x86_64-release.tar.gz
+
+      - name: Upload run-scoped release l4h bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: l4h-release-${{ steps.meta.outputs.l4h_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: l4h-prebuilt/prebuilt-x86_64-release.tar.gz
+          retention-days: 1
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: l4h-build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            l4h/build/*.log
+            l4h/build/*/*.log
+          if-no-files-found: ignore
+          retention-days: 3
+
+  kvm-linux-baseline:
+    name: KVM Linux PV baseline (release x86_64)
+    if: github.repository == 'AFK-surf/unikraft'
+    needs: prepare-l4h
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: debian:trixie
+      options: --device /dev/kvm
+    env:
+      L4H_REPO: ${{ needs.prepare-l4h.outputs.l4h_repo }}
+      L4H_SHA: ${{ needs.prepare-l4h.outputs.l4h_sha }}
+      L4H_CACHE_HIT: ${{ needs.prepare-l4h.outputs.cache_hit }}
+      VMBENCH_ITERS: ${{ inputs.vmbench_iters || '5' }}
+    steps:
+      - name: Install git
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Checkout l4h runtime scripts (no submodules)
+        run: |
+          set -euo pipefail
+          rm -rf l4h
+          mkdir -p l4h
+          git -C l4h init
+          git -C l4h remote add origin "https://github.com/${L4H_REPO}.git"
+          git -C l4h fetch --depth 1 origin "$L4H_SHA"
+          git -C l4h checkout --detach FETCH_HEAD
+
+      - name: Download run-scoped release l4h bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: l4h-release-${{ needs.prepare-l4h.outputs.l4h_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: l4h-prebuilt
+
+      - name: Set up x86_64 QEMU/KVM runtime
+        run: l4h/tools/ci-setup.sh x86_64-run
+
+      - name: Verify and unpack release l4h bundle
+        run: |
+          support/l4h/ci/verify-l4h-bundle.sh l4h-prebuilt/prebuilt-x86_64-release.tar.gz l4h
+
+      - name: Run KVM probe and Linux PV baseline
+        run: |
+          support/l4h/ci/run-kvm-baseline.sh l4h results
+
+      - name: Upload raw KVM logs and baseline results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: l4h-pv-baseline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/
+          retention-days: 7
