@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+config APP_L4H_STORAGE
+	bool "l4h PV storage acceptance application"
+	default y
+	select LIBUKBOOT
+	select LIBUKBLKDEV
+	select LIBVIRTIO_BLK
+	help
+		Standalone ukboot -> ukblkdev storage acceptance application
+		replaying a real SQLite 3 OLTP + WAL + checkpoint block trace
+		and verifying scatter-gather, queue wrap-around, flush durability,
+		and read-only write rejection.

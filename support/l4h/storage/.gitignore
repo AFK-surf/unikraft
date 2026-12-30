@@ -1,0 +1,5 @@
+build/
+linux/l4h-storage-linux
+app/build/
+app/.config
+app/.config.old

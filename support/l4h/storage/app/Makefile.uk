@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+$(eval $(call addlib,appl4hstorage))
+
+APPL4HSTORAGE_GEN_DIR ?= $(APPL4HSTORAGE_BASE)/../build/generated
+APPL4HSTORAGE_TRACE_HDR := $(APPL4HSTORAGE_GEN_DIR)/trace_sqlite.h
+
+$(APPL4HSTORAGE_TRACE_HDR): $(APPL4HSTORAGE_BASE)/../tools/capture_sqlite_trace.py $(APPL4HSTORAGE_BASE)/../tools/io_trace_hook.c
+	@mkdir -p $(dir $@)
+	@python3 $(APPL4HSTORAGE_BASE)/../tools/capture_sqlite_trace.py --out $@
+
+UK_PREPARE-y += $(APPL4HSTORAGE_TRACE_HDR)
+
+APPL4HSTORAGE_CINCLUDES-y += -I$(APPL4HSTORAGE_BASE)/../common -I$(APPL4HSTORAGE_GEN_DIR)
+APPL4HSTORAGE_CFLAGS-y += -Wall -Wextra -Werror
+APPL4HSTORAGE_SRCS-y += $(APPL4HSTORAGE_BASE)/main_uk.c
+APPL4HSTORAGE_SRCS-y += $(APPL4HSTORAGE_BASE)/../common/storage_core.c
